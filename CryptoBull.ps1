@@ -36,19 +36,18 @@ function Format-CryptoPrice {
     return $Price.ToString('0.00000000', $Culture).TrimEnd('0').TrimEnd('.')
 }
 
-function Get-TickDirection {
+function Get-MarketDirection {
     param(
-        [Nullable[double]]$Previous,
-        [double]$Current
+        [double]$ChangePct,
+        [double]$FlatThresholdPct = 0.15
     )
-    if ($null -eq $Previous -or $Previous -le 0) {
+    if ([double]::IsNaN($ChangePct) -or [double]::IsInfinity($ChangePct)) {
         return 'idle'
     }
-    $DeltaPercent = ($Current - $Previous) / $Previous * 100
-    if ([Math]::Abs($DeltaPercent) -lt 0.0005) {
+    if ([Math]::Abs($ChangePct) -lt $FlatThresholdPct) {
         return 'flat'
     }
-    if ($DeltaPercent -gt 0) {
+    if ($ChangePct -gt 0) {
         return 'up'
     }
     return 'down'
@@ -109,7 +108,7 @@ function Invoke-SelfTest {
     if ((Format-CryptoPrice 63364.01) -ne '63,364.01') {
         throw '价格格式自测失败'
     }
-    if ((Get-TickDirection 100.0 100.1) -ne 'up' -or (Get-TickDirection 100.0 99.9) -ne 'down') {
+    if ((Get-MarketDirection 0.16) -ne 'up' -or (Get-MarketDirection -0.16) -ne 'down' -or (Get-MarketDirection 0.10) -ne 'flat') {
         throw '涨跌判断自测失败'
     }
     Write-Output 'SELF_TEST_OK'
@@ -302,7 +301,7 @@ $State = @{
     Scale          = 1.0
     Compact        = $false
     Paused         = $false
-    Sound          = $false
+    Sound          = $true
     DomesticColors = $true
     Fetching       = $false
     FetchTask      = $null
@@ -316,6 +315,10 @@ $State = @{
     WalkPosition   = 3.0
     LastAnimation  = [DateTime]::UtcNow
     LastMood       = ''
+    NextBullCall   = [DateTime]::MinValue
+    BullCallUntil  = [DateTime]::MinValue
+    NextMamaCall   = [DateTime]::MinValue
+    MamaCallUntil  = [DateTime]::MinValue
     DemoStep       = 0
     Closed         = $false
 }
@@ -326,14 +329,42 @@ $HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd('CryptoBull/1.0 (read-only 
 
 $AppDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BullFrames = New-Object Collections.Generic.List[Windows.Controls.Image]
+$script:BullCallPlayer = New-Object Windows.Media.MediaPlayer
+$script:MamaCallPlayer = New-Object Windows.Media.MediaPlayer
+
+function Initialize-EffectAudio {
+    $BullCallAudioPath = Join-Path $AppDirectory 'assets\bull-callout-niulai.mp3'
+    $MamaCallAudioPath = Join-Path $AppDirectory 'assets\bull-callout-mama.mp3'
+    foreach ($Audio in @(@($BullCallPlayer, $BullCallAudioPath, '牛来'), @($MamaCallPlayer, $MamaCallAudioPath, '妈妈'))) {
+        if (-not (Test-Path -LiteralPath $Audio[1])) {
+            throw "缺少$($Audio[2])音效：$($Audio[1])"
+        }
+        $Audio[0].Open([Uri]::new($Audio[1], [UriKind]::Absolute))
+        $Audio[0].Volume = 0.9
+    }
+}
+
+function Play-EffectAudio {
+    param([object]$Player)
+    if (-not $State.Sound) {
+        return
+    }
+    try {
+        $Player.Stop()
+        $Player.Position = [TimeSpan]::Zero
+        $Player.Play()
+    }
+    catch {
+    }
+}
 
 function Initialize-BullSprites {
     $BullCanvas.Children.Clear()
-    $BullCanvas.Width = 200
+    $BullCanvas.Width = 210
     $BullCanvas.Height = 180
     $BullCanvas.Margin = New-Object Windows.Thickness(0, 24, 0, 0)
-    for ($Index = 1; $Index -le 7; $Index++) {
-        $SpritePath = Join-Path $AppDirectory ("assets\bull-frame-{0}.png" -f $Index)
+    for ($Index = 1; $Index -le 11; $Index++) {
+        $SpritePath = Join-Path $AppDirectory ("assets\bull-walk-{0:D2}.png" -f $Index)
         if (-not (Test-Path -LiteralPath $SpritePath)) {
             throw "缺少牛动画图片：$SpritePath"
         }
@@ -346,40 +377,66 @@ function Initialize-BullSprites {
 
         $Image = New-Object Windows.Controls.Image
         $Image.Source = $Bitmap
-        $Image.Width = 200
-        $Image.Height = 190
+        $Image.Width = 190
+        $Image.Height = 185
         $Image.Stretch = [Windows.Media.Stretch]::Uniform
-        $Image.Visibility = $(if ($Index -eq 4) { 'Visible' } else { 'Collapsed' })
-        [Windows.Controls.Canvas]::SetLeft($Image, 0)
-        [Windows.Controls.Canvas]::SetTop($Image, -8)
+        $Image.Visibility = $(if ($Index -eq 6) { 'Visible' } else { 'Collapsed' })
+        [Windows.Controls.Canvas]::SetLeft($Image, 10)
+        [Windows.Controls.Canvas]::SetTop($Image, -7)
         [Windows.Media.RenderOptions]::SetBitmapScalingMode($Image, [Windows.Media.BitmapScalingMode]::HighQuality)
         [void]$BullCanvas.Children.Add($Image)
         $BullFrames.Add($Image)
     }
 
-    $script:Confetti1 = New-Object Windows.Shapes.Rectangle
-    $Confetti1.Width = 7
-    $Confetti1.Height = 3
-    $Confetti1.Fill = Get-Brush '#FFFF5F6D'
-    [Windows.Controls.Canvas]::SetLeft($Confetti1, 18)
-    [Windows.Controls.Canvas]::SetTop($Confetti1, 25)
-    [void]$BullCanvas.Children.Add($Confetti1)
+    $CalloutPath = Join-Path $AppDirectory 'assets\bull-callout-niulai.png'
+    if (-not (Test-Path -LiteralPath $CalloutPath)) {
+        throw "缺少牛来特效图片：$CalloutPath"
+    }
+    $CalloutBitmap = New-Object Windows.Media.Imaging.BitmapImage
+    $CalloutBitmap.BeginInit()
+    $CalloutBitmap.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+    $CalloutBitmap.UriSource = New-Object Uri($CalloutPath, [UriKind]::Absolute)
+    $CalloutBitmap.EndInit()
+    $CalloutBitmap.Freeze()
 
-    $script:Confetti2 = New-Object Windows.Shapes.Rectangle
-    $Confetti2.Width = 7
-    $Confetti2.Height = 3
-    $Confetti2.Fill = Get-Brush '#FFFFB44A'
-    [Windows.Controls.Canvas]::SetLeft($Confetti2, 145)
-    [Windows.Controls.Canvas]::SetTop($Confetti2, 34)
-    [void]$BullCanvas.Children.Add($Confetti2)
+    $script:BullCallout = New-Object Windows.Controls.Image
+    $BullCallout.Source = $CalloutBitmap
+    $BullCallout.Width = 118
+    $BullCallout.Height = 96
+    $BullCallout.Stretch = [Windows.Media.Stretch]::Uniform
+    $BullCallout.Visibility = 'Collapsed'
+    $BullCallout.IsHitTestVisible = $false
+    $BullCallout.RenderTransformOrigin = New-Object Windows.Point(0.5, 0.5)
+    $script:BullCalloutScale = New-Object Windows.Media.ScaleTransform(1.0, 1.0)
+    $BullCallout.RenderTransform = $BullCalloutScale
+    [Windows.Controls.Canvas]::SetLeft($BullCallout, 91)
+    [Windows.Controls.Canvas]::SetTop($BullCallout, -8)
+    [void]$BullCanvas.Children.Add($BullCallout)
 
-    $script:Confetti3 = New-Object Windows.Shapes.Rectangle
-    $Confetti3.Width = 7
-    $Confetti3.Height = 3
-    $Confetti3.Fill = Get-Brush '#FF7CE7FF'
-    [Windows.Controls.Canvas]::SetLeft($Confetti3, 23)
-    [Windows.Controls.Canvas]::SetTop($Confetti3, 67)
-    [void]$BullCanvas.Children.Add($Confetti3)
+    $MamaCalloutPath = Join-Path $AppDirectory 'assets\bull-callout-mama.png'
+    if (-not (Test-Path -LiteralPath $MamaCalloutPath)) {
+        throw "缺少妈妈特效图片：$MamaCalloutPath"
+    }
+    $MamaCalloutBitmap = New-Object Windows.Media.Imaging.BitmapImage
+    $MamaCalloutBitmap.BeginInit()
+    $MamaCalloutBitmap.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+    $MamaCalloutBitmap.UriSource = New-Object Uri($MamaCalloutPath, [UriKind]::Absolute)
+    $MamaCalloutBitmap.EndInit()
+    $MamaCalloutBitmap.Freeze()
+
+    $script:MamaCallout = New-Object Windows.Controls.Image
+    $MamaCallout.Source = $MamaCalloutBitmap
+    $MamaCallout.Width = 112
+    $MamaCallout.Height = 112
+    $MamaCallout.Stretch = [Windows.Media.Stretch]::Uniform
+    $MamaCallout.Visibility = 'Collapsed'
+    $MamaCallout.IsHitTestVisible = $false
+    $MamaCallout.RenderTransformOrigin = New-Object Windows.Point(0.5, 0.5)
+    $script:MamaCalloutScale = New-Object Windows.Media.ScaleTransform(1.0, 1.0)
+    $MamaCallout.RenderTransform = $MamaCalloutScale
+    [Windows.Controls.Canvas]::SetLeft($MamaCallout, 94)
+    [Windows.Controls.Canvas]::SetTop($MamaCallout, -14)
+    [void]$BullCanvas.Children.Add($MamaCallout)
 
     $script:SleepZ = New-Object Windows.Controls.TextBlock
     $SleepZ.Text = 'Zᶻ'
@@ -483,27 +540,17 @@ function Update-Mascot {
     $Mood = $State.Direction
     $Weights = New-Object 'double[]' $BullFrames.Count
 
+    $CycleLength = $BullFrames.Count
     if ($Mood -eq 'flat' -or $Mood -eq 'error') {
-        $Weights[3] = 1.0
+        $Weights[5] = 1.0
     }
     else {
-        $Sequence = @(0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1)
-        $FramesPerSecond = $(if ($Mood -eq 'up') { 10.0 } elseif ($Mood -eq 'down') { 4.5 } else { 7.0 })
+        $Sequence = @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+        $FramesPerSecond = $(if ($Mood -eq 'up') { 7.0 } elseif ($Mood -eq 'down') { 4.5 } else { 7.0 })
         $State.WalkPosition = ($State.WalkPosition + $DeltaSeconds * $FramesPerSecond) % $Sequence.Count
         $Segment = [int][Math]::Floor($State.WalkPosition)
-        $Fraction = $State.WalkPosition - $Segment
-        $FromFrame = $Sequence[$Segment]
-        $ToFrame = $Sequence[($Segment + 1) % $Sequence.Count]
-        $BlendStart = 0.55
-        if ($Fraction -le $BlendStart) {
-            $Weights[$FromFrame] = 1.0
-        }
-        else {
-            $BlendFraction = ($Fraction - $BlendStart) / (1.0 - $BlendStart)
-            $Ease = 0.5 - 0.5 * [Math]::Cos([Math]::PI * $BlendFraction)
-            $Weights[$FromFrame] += 1.0 - $Ease
-            $Weights[$ToFrame] += $Ease
-        }
+        # 新帧的轮廓差异较大，交叉淡入会形成半透明重影；每个时刻只显示一张完整帧。
+        $Weights[$Sequence[$Segment]] = 1.0
     }
 
     for ($Index = 0; $Index -lt $BullFrames.Count; $Index++) {
@@ -512,7 +559,7 @@ function Update-Mascot {
         $BullFrames[$Index].Visibility = $(if ($Weight -gt 0.005) { 'Visible' } else { 'Collapsed' })
     }
 
-    $StrideAngle = $State.WalkPosition / 12.0 * 2.0 * [Math]::PI
+    $StrideAngle = $State.WalkPosition / $CycleLength * 2.0 * [Math]::PI
     if ($Mood -eq 'up') {
         $OffsetY = -[Math]::Abs([Math]::Sin($StrideAngle * 2.0)) * 7.0
         $OffsetX = [Math]::Sin($StrideAngle) * 1.8
@@ -531,22 +578,72 @@ function Update-Mascot {
     }
     $BullTransform.Y = $OffsetY
     $BullTransform.X = $OffsetX
-    $BullCanvas.Opacity = $(if ($Mood -eq 'flat') { 0.98 + [Math]::Sin($State.Phase * 0.5) * 0.02 } else { 1.0 })
+    $BullCanvas.Opacity = 1.0
+
+    $ShowBullCall = $false
+    $ShowMamaCall = $false
+    if ($Mood -eq 'up') {
+        if ($Now -ge $State.NextBullCall) {
+            $State.BullCallUntil = $Now.AddSeconds(1.1)
+            $State.NextBullCall = $Now.AddSeconds(2.8 + (Get-Random -Minimum 0 -Maximum 1900) / 1000.0)
+            Play-EffectAudio $BullCallPlayer
+        }
+        $ShowBullCall = ($Now -lt $State.BullCallUntil)
+    }
+    else {
+        $State.NextBullCall = [DateTime]::MinValue
+        $State.BullCallUntil = [DateTime]::MinValue
+    }
+
+    if ($Mood -eq 'down') {
+        if ($Now -ge $State.NextMamaCall) {
+            $State.MamaCallUntil = $Now.AddSeconds(1.1)
+            $State.NextMamaCall = $Now.AddSeconds(2.8 + (Get-Random -Minimum 0 -Maximum 1900) / 1000.0)
+            Play-EffectAudio $MamaCallPlayer
+        }
+        $ShowMamaCall = ($Now -lt $State.MamaCallUntil)
+    }
+    else {
+        $State.NextMamaCall = [DateTime]::MinValue
+        $State.MamaCallUntil = [DateTime]::MinValue
+    }
+
+    $BullCallout.Visibility = $(if ($ShowBullCall) { 'Visible' } else { 'Collapsed' })
+    if ($ShowBullCall) {
+        $CallProgress = 1.0 - [Math]::Max(0.0, ($State.BullCallUntil - $Now).TotalSeconds) / 1.1
+        $BullCallout.Opacity = [Math]::Min(1.0, [Math]::Min($CallProgress * 4.0, (1.0 - $CallProgress) * 4.0))
+        $CalloutScale = 0.82 + [Math]::Min(0.18, $CallProgress * 0.36)
+        $BullCalloutScale.ScaleX = $CalloutScale
+        $BullCalloutScale.ScaleY = $CalloutScale
+        $BubbleText.Text = '牛来！'
+    }
+    elseif ($Mood -eq 'up' -and $State.LastMood -eq 'up') {
+        $BubbleText.Text = '上涨走起'
+    }
+
+    $MamaCallout.Visibility = $(if ($ShowMamaCall) { 'Visible' } else { 'Collapsed' })
+    if ($ShowMamaCall) {
+        $MamaProgress = 1.0 - [Math]::Max(0.0, ($State.MamaCallUntil - $Now).TotalSeconds) / 1.1
+        $MamaCallout.Opacity = [Math]::Min(1.0, [Math]::Min($MamaProgress * 4.0, (1.0 - $MamaProgress) * 4.0))
+        $MamaScale = 0.82 + [Math]::Min(0.18, $MamaProgress * 0.36)
+        $MamaCalloutScale.ScaleX = $MamaScale
+        $MamaCalloutScale.ScaleY = $MamaScale
+        $BubbleText.Text = '妈妈'
+    }
+    elseif ($Mood -eq 'down' -and $State.LastMood -eq 'down') {
+        $BubbleText.Text = '回调中…'
+    }
 
     if ($State.LastMood -ne $Mood) {
         $Colors = Get-TrendColors
         $UpColor = $Colors[0]
         $DownColor = $Colors[1]
-        $ConfettiVisibility = $(if ($Mood -eq 'up') { 'Visible' } else { 'Collapsed' })
-        $Confetti1.Visibility = $ConfettiVisibility
-        $Confetti2.Visibility = $ConfettiVisibility
-        $Confetti3.Visibility = $ConfettiVisibility
         $SleepZ.Visibility = $(if ($Mood -eq 'flat') { 'Visible' } else { 'Collapsed' })
         $ErrorMark.Visibility = $(if ($Mood -eq 'error') { 'Visible' } else { 'Collapsed' })
 
         switch ($Mood) {
             'up' {
-                $BubbleText.Text = '牛来了！'
+                $BubbleText.Text = '上涨走起'
                 $BubbleText.Foreground = Get-Brush $UpColor
                 $BubbleBorder.BorderBrush = Get-Brush $UpColor
             }
@@ -572,6 +669,14 @@ function Update-Mascot {
             }
         }
         $State.LastMood = $Mood
+    }
+
+    # 状态刚切换时，特效文字优先于默认的趋势气泡。
+    if ($ShowBullCall) {
+        $BubbleText.Text = '牛来！'
+    }
+    elseif ($ShowMamaCall) {
+        $BubbleText.Text = '妈妈'
     }
 }
 
@@ -621,17 +726,14 @@ function New-DemoTicker {
 
 function Apply-Ticker {
     param([pscustomobject]$Ticker)
-    $Previous = $State.PreviousPrice
     $State.PreviousPrice = [double]$Ticker.Price
     $State.Ticker = $Ticker
-    $State.Direction = Get-TickDirection $Previous ([double]$Ticker.Price)
+    # 每个币种都按其当前 24 小时涨跌幅判定，避免刷新间的报价噪声反复切换状态。
+    $State.Direction = Get-MarketDirection ([double]$Ticker.ChangePct)
     $State.Error = ''
     $State.Fetching = $false
     $State.FetchTask = $null
     $State.NextFetch = [DateTime]::Now.AddSeconds($State.Interval)
-    if ($State.Sound -and $State.Direction -eq 'up') {
-        [System.Media.SystemSounds]::Asterisk.Play()
-    }
     Update-StaticUi
 }
 
@@ -768,6 +870,7 @@ $TopmostItem.Add_Click({ $Window.Topmost = $TopmostItem.IsChecked })
 [void]$MainMenu.Items.Add($TopmostItem)
 
 $SoundItem = New-MenuItem '声音提醒' $null -Checkable
+$SoundItem.IsChecked = $State.Sound
 $SoundItem.Add_Click({ $State.Sound = $SoundItem.IsChecked })
 [void]$MainMenu.Items.Add($SoundItem)
 
@@ -855,6 +958,8 @@ $Window.Add_KeyDown({
 
 $Window.Add_Closed({
     $State.Closed = $true
+    $BullCallPlayer.Close()
+    $MamaCallPlayer.Close()
     if ($null -ne $HttpClient) {
         $HttpClient.Dispose()
     }
@@ -881,6 +986,7 @@ $Timer.Add_Tick({
 
 Apply-WindowSize
 Center-Window
+Initialize-EffectAudio
 Initialize-BullSprites
 Update-StaticUi
 Update-Mascot
